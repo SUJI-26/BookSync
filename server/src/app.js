@@ -3,6 +3,8 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import morgan from 'morgan'
+import { isDatabaseConnected } from './config/db.js'
+import { env } from './config/env.js'
 
 const app = express()
 
@@ -10,24 +12,26 @@ app.disable('x-powered-by')
 
 // Security middleware
 app.use(helmet())
-
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: env.CLIENT_URL,
     credentials: true,
   })
 )
 
 // Request parsing
 app.use(express.json({ limit: '100kb' }))
-app.use(express.urlencoded({
-  extended: false,
-  limit: '100kb',
-}))
+
+app.use(
+  express.urlencoded({
+    extended: false,
+    limit: '100kb',
+  })
+)
 
 // Request logging
 app.use(
-  morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev')
+  morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev')
 )
 
 // Root route
@@ -39,13 +43,28 @@ app.get('/', (req, res) => {
   })
 })
 
-// Server health check
+// Health check
 app.get('/api/v1/health', (req, res) => {
   res.status(200).json({
     success: true,
     data: {
       service: 'BookSync API',
       status: 'healthy',
+      timestamp: new Date().toISOString(),
+    },
+  })
+})
+
+// Database readiness check
+app.get('/api/v1/ready', (req, res) => {
+  const isReady = isDatabaseConnected()
+
+  res.status(isReady ? 200 : 503).json({
+    success: isReady,
+    data: {
+      service: 'BookSync API',
+      status: isReady ? 'ready' : 'unavailable',
+      database: isReady ? 'connected' : 'disconnected',
       timestamp: new Date().toISOString(),
     },
   })
@@ -62,13 +81,13 @@ app.use((req, res) => {
   })
 })
 
-// Initial global error handler
+// Global error handler
 app.use((err, req, res, next) => {
   if (res.headersSent) {
     return next(err)
   }
 
-  console.error(err)
+  console.error(err.name)
 
   const statusCode =
     Number.isInteger(err.status) &&
@@ -80,12 +99,14 @@ app.use((err, req, res, next) => {
   res.status(statusCode).json({
     success: false,
     error: {
-      code: statusCode === 500
-        ? 'INTERNAL_SERVER_ERROR'
-        : 'INVALID_REQUEST',
-      message: statusCode === 500
-        ? 'Something went wrong'
-        : 'Invalid request',
+      code:
+        statusCode === 500
+          ? 'INTERNAL_SERVER_ERROR'
+          : 'INVALID_REQUEST',
+      message:
+        statusCode === 500
+          ? 'Something went wrong'
+          : 'Invalid request',
     },
   })
 })

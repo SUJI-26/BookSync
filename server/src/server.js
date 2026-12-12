@@ -1,18 +1,70 @@
 
-import 'dotenv/config'
+import { env } from './config/env.js'
 import app from './app.js'
+import { connectDB, disconnectDB } from './config/db.js'
 
-const PORT = Number(process.env.PORT || 5000)
+const PORT = env.PORT
+let server
+let isShuttingDown = false
 
-const server = app.listen(PORT, () => {
-  console.log('-----------------------------------')
-  console.log('BookSync Backend')
-  console.log(`Environment: ${process.env.NODE_ENV || 'development'}`)
-  console.log(`Server: http://localhost:${PORT}`)
-  console.log('-----------------------------------')
+async function startServer() {
+  try {
+    await connectDB()
+
+    server = app.listen(PORT, () => {
+      console.log('-----------------------------------')
+      console.log('BookSync Backend')
+      console.log(`Environment: ${env.NODE_ENV}`)
+      console.log(`Server: http://localhost:${PORT}`)
+      console.log('-----------------------------------')
+    })
+
+    server.on('error', async (error) => {
+      console.error('HTTP server error:', error.code || error.name)
+      await disconnectDB().catch(() => {})
+      process.exit(1)
+    })
+  } catch (error) {
+console.error('Application startup failed:', {
+  name: error.name,
+  code: error.code,
+  codeName: error.codeName,
+  message: error.message,
 })
+    await disconnectDB().catch(() => {})
+    process.exit(1)
+  }
+}
 
-server.on('error', (error) => {
-  console.error('Server startup failed:', error.message)
-  process.exit(1)
-})
+async function shutdown(signal) {
+  if (isShuttingDown) return
+
+  isShuttingDown = true
+
+  console.log(`${signal} received. Shutting down...`)
+
+  const timeout = setTimeout(() => process.exit(1), 10000)
+  timeout.unref()
+
+  try {
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error)
+          else resolve()
+        })
+      })
+    }
+
+    await disconnectDB()
+    clearTimeout(timeout)
+    process.exit(0)
+  } catch {
+    process.exit(1)
+  }
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+
+startServer()
