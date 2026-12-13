@@ -1,4 +1,3 @@
-
 import 'dotenv/config'
 import { z } from 'zod'
 
@@ -20,6 +19,8 @@ const envSchema = z.object({
   ),
 
   MONGODB_DB_NAME: z.string().min(1),
+
+  JWT_SECRET: z.string().regex(/^[a-fA-F0-9]{128}$/),
 })
 
 const result = envSchema.safeParse(process.env)

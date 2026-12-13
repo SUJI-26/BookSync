@@ -2,6 +2,17 @@
 import { env } from './config/env.js'
 import app from './app.js'
 import { connectDB, disconnectDB } from './config/db.js'
+import { User } from './models/User.js'
+import { Session } from './models/Session.js'
+import { Business } from './models/Business.js'
+import { Membership } from './models/Membership.js'
+import {
+  SchedulingGuard,
+} from './models/SchedulingGuard.js'
+
+
+
+
 
 const PORT = env.PORT
 let server
@@ -10,6 +21,17 @@ let isShuttingDown = false
 async function startServer() {
   try {
     await connectDB()
+await Promise.all([
+  User.createIndexes(),
+  Session.createIndexes(),
+  Business.createIndexes(),
+  Membership.createIndexes(),
+  SchedulingGuard.createIndexes(),
+])
+
+console.log('Database indexes initialized')
+
+console.log('Authentication indexes initialized')
 
     server = app.listen(PORT, () => {
       console.log('-----------------------------------')
