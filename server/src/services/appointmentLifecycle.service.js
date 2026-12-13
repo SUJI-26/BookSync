@@ -14,6 +14,9 @@ import { User } from '../models/User.js'
 
 import { ApiError } from '../utils/ApiError.js'
 
+import { recordEvent } from './event.service.js'
+import { EVENTS } from '../utils/eventTypes.js'
+
 import {
   assertBookingChangeAllowed,
   assertFinalStatusAllowed,
@@ -275,28 +278,32 @@ export async function cancelAppointment(args) {
         isAdmin,
       })
 
-  const offered = await offerReleasedSlot({
-  slot: appointment,
+      // SESSION 8: WAITLIST RECOVERY
 
-  sourceFilter: {
-    businessId: appointment.businessId,
-    staffId: appointment.staffId,
-    appointmentId: appointment._id,
-    reservationType: 'BOOKING',
-  },
+      const offered = await offerReleasedSlot({
+        slot: appointment,
 
-  business,
-  session,
+        sourceFilter: {
+          businessId: appointment.businessId,
+          staffId: appointment.staffId,
+          appointmentId: appointment._id,
+          reservationType: 'BOOKING',
+        },
 
-  skipCustomerId: appointment.customerId,
-})
+        business,
+        session,
 
-if (!offered) {
-  await releaseReservations(
-    appointment,
-    session
-  )
-}
+        skipCustomerId: appointment.customerId,
+      })
+
+      // Release publicly if no customer is eligible.
+
+      if (!offered) {
+        await releaseReservations(
+          appointment,
+          session
+        )
+      }
 
       appointment.status = 'CANCELLED'
       appointment.cancelledAt = new Date()
@@ -305,6 +312,22 @@ if (!offered) {
         args.input.reason
 
       await appointment.save({ session })
+
+      // SESSION 9: CANCELLATION EVENT
+
+      await recordEvent({
+        businessId: appointment.businessId,
+
+        actorId: args.userId,
+        recipientId: appointment.customerId,
+
+        action: EVENTS.APPOINTMENT_CANCELLED,
+
+        entityType: 'APPOINTMENT',
+        entityId: appointment._id,
+
+        session,
+      })
 
       const response = {
         ...appointmentView(appointment),
@@ -393,7 +416,7 @@ export async function rescheduleAppointment(args) {
         session,
       })
 
-      // Ignore the original appointment's own reservations.
+      // Ignore original appointment reservations.
 
       const reservations = context.reservations.filter(
         item =>
@@ -410,6 +433,7 @@ export async function rescheduleAppointment(args) {
           ...context.service,
 
           // Preserve original booking duration.
+
           durationMinutes: appointment.durationMinutes,
         },
 
@@ -433,8 +457,10 @@ export async function rescheduleAppointment(args) {
 
       const customerConflict = await Appointment.exists({
         _id: { $ne: appointment._id },
+
         businessId: args.businessId,
         customerId: appointment.customerId,
+
         status: 'CONFIRMED',
 
         startAt: { $lt: endAt },
@@ -448,7 +474,7 @@ export async function rescheduleAppointment(args) {
         )
       }
 
-      // Create the replacement appointment.
+      // Create replacement appointment.
 
       const [replacement] = await Appointment.create(
         [{
@@ -508,7 +534,7 @@ export async function rescheduleAppointment(args) {
         newBlocks.map(block => block.getTime())
       )
 
-      // Blocks that belong to both appointments.
+      // Blocks shared by both appointments.
 
       const retainedBlocks = sameStaff
         ? oldBlocks.filter(block =>
@@ -524,7 +550,7 @@ export async function rescheduleAppointment(args) {
           !newTimes.has(block.getTime())
       )
 
-      // New blocks that must be reserved.
+      // Additional blocks required for the new booking.
 
       const insertedBlocks = newBlocks.filter(
         block =>
@@ -569,49 +595,59 @@ export async function rescheduleAppointment(args) {
         }
       }
 
-      // Release unused original reservation blocks.
+      // ==========================================
+      // SESSION 8: WAITLIST SLOT RECOVERY
+      // ==========================================
 
-if (releasedBlocks.length > 0) {
-  let offered = false
+      if (releasedBlocks.length > 0) {
+        let offered = false
 
-  // Recover the old slot only if its complete
-  // reservation interval has been released.
-  if (releasedBlocks.length === oldBlocks.length) {
-    offered = await offerReleasedSlot({
-      slot: appointment,
-      sourceFilter: oldFilter,
-      business,
-      session,
+        // Recover a slot only when its complete
+        // original reservation interval is released.
 
-      skipCustomerId: appointment.customerId,
-    })
-  }
+        if (
+          releasedBlocks.length === oldBlocks.length
+        ) {
+          offered = await offerReleasedSlot({
+            slot: appointment,
 
-  if (!offered) {
-    const released =
-      await SlotReservation.deleteMany(
-        {
-          ...oldFilter,
+            sourceFilter: oldFilter,
 
-          blockStart: {
-            $in: releasedBlocks,
-          },
-        },
-        { session }
-      )
+            business,
+            session,
 
-    if (
-      released.deletedCount !==
-      releasedBlocks.length
-    ) {
-      throw new Error(
-        'Reservation integrity mismatch'
-      )
-    }
-  }
-}
+            skipCustomerId: appointment.customerId,
+          })
+        }
 
-      // Reserve additional blocks for the replacement.
+        // Release unused blocks publicly
+        // if no waitlist offer was created.
+
+        if (!offered) {
+          const released =
+            await SlotReservation.deleteMany(
+              {
+                ...oldFilter,
+
+                blockStart: {
+                  $in: releasedBlocks,
+                },
+              },
+              { session }
+            )
+
+          if (
+            released.deletedCount !==
+            releasedBlocks.length
+          ) {
+            throw new Error(
+              'Reservation integrity mismatch'
+            )
+          }
+        }
+      }
+
+      // Reserve additional blocks.
 
       if (insertedBlocks.length > 0) {
         await SlotReservation.insertMany(
@@ -633,11 +669,27 @@ if (releasedBlocks.length > 0) {
         )
       }
 
-      // Mark the original appointment as rescheduled.
+      // Update original appointment status.
 
       appointment.status = 'RESCHEDULED'
 
       await appointment.save({ session })
+
+      // SESSION 9: RESCHEDULING EVENT
+
+      await recordEvent({
+        businessId: appointment.businessId,
+
+        actorId: args.userId,
+        recipientId: appointment.customerId,
+
+        action: EVENTS.APPOINTMENT_RESCHEDULED,
+
+        entityType: 'APPOINTMENT',
+        entityId: replacement._id,
+
+        session,
+      })
 
       const response = {
         previousAppointment:
@@ -704,6 +756,8 @@ export async function finalizeAppointment(args) {
         status: args.input.status,
       })
 
+      // Release completed appointment reservations.
+
       await releaseReservations(
         appointment,
         session
@@ -712,6 +766,24 @@ export async function finalizeAppointment(args) {
       appointment.status = args.input.status
 
       await appointment.save({ session })
+
+      // SESSION 9: COMPLETED / NO-SHOW EVENT
+
+      await recordEvent({
+        businessId: appointment.businessId,
+
+        actorId: args.userId,
+        recipientId: appointment.customerId,
+
+        action: appointment.status === 'COMPLETED'
+          ? EVENTS.APPOINTMENT_COMPLETED
+          : EVENTS.APPOINTMENT_NO_SHOW,
+
+        entityType: 'APPOINTMENT',
+        entityId: appointment._id,
+
+        session,
+      })
 
       const response = appointmentView(
         appointment

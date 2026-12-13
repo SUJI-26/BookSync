@@ -1,16 +1,13 @@
 
 import mongoose from 'mongoose'
-
-import {
-  randomBytes,
-  createHash,
-} from 'node:crypto'
+import { randomBytes, createHash } from 'node:crypto'
 
 import { Appointment } from '../models/Appointment.js'
 import { SlotReservation } from '../models/SlotReservation.js'
 import { IdempotencyKey } from '../models/IdempotencyKey.js'
 import { SchedulingGuard } from '../models/SchedulingGuard.js'
 
+import { Business } from '../models/Business.js'
 import { User } from '../models/User.js'
 import { Membership } from '../models/Membership.js'
 import { StaffProfile } from '../models/StaffProfile.js'
@@ -19,48 +16,115 @@ import { ApiError } from '../utils/ApiError.js'
 
 import {
   localDateKey,
-  generateAvailableSlots,
   getTimeBlocks,
+  generateAvailableSlots,
 } from '../utils/scheduling.js'
 
 import {
   loadSchedulingContext,
 } from './availability.service.js'
 
+import { recordEvent } from './event.service.js'
+import { EVENTS } from '../utils/eventTypes.js'
+
+// ==========================================
+// APPOINTMENT RESPONSE UTILITY
+// ==========================================
+
 export function appointmentView(appointment) {
   return {
     id: String(appointment._id),
-    bookingReference: appointment.bookingReference,
-    businessId: String(appointment.businessId),
-    customerId: String(appointment.customerId),
-    staffId: String(appointment.staffId),
-    serviceId: String(appointment.serviceId),
-    serviceName: appointment.serviceName,
-    durationMinutes: appointment.durationMinutes,
-    priceMinor: appointment.priceMinor,
-    startAt: new Date(appointment.startAt).toISOString(),
-    endAt: new Date(appointment.endAt).toISOString(),
+
+    bookingReference:
+      appointment.bookingReference,
+
+    businessId:
+      String(appointment.businessId),
+
+    customerId:
+      String(appointment.customerId),
+
+    staffId:
+      String(appointment.staffId),
+
+    serviceId:
+      String(appointment.serviceId),
+
+    serviceName:
+      appointment.serviceName,
+
+    durationMinutes:
+      appointment.durationMinutes,
+
+    priceMinor:
+      appointment.priceMinor,
+
+    startAt:
+      new Date(appointment.startAt).toISOString(),
+
+    endAt:
+      new Date(appointment.endAt).toISOString(),
+
     status: appointment.status,
+
     source: appointment.source,
   }
 }
 
-function createBookingReference() {
-  return `BS-${randomBytes(8)
-    .toString('hex')
-    .toUpperCase()}`
-}
+// ==========================================
+// IDEMPOTENCY UTILITIES
+// ==========================================
 
-function hashRequest(input, customerId) {
+function requestHash(payload) {
   return createHash('sha256')
-    .update(JSON.stringify([
-      input.serviceId,
-      input.staffId,
-      customerId,
-      input.startAt.toISOString(),
-    ]))
+    .update(JSON.stringify(payload))
     .digest('hex')
 }
+
+async function getReplay(
+  filter,
+  hash,
+  session
+) {
+  const previous = await IdempotencyKey.findOne(
+    filter
+  )
+    .session(session)
+    .lean()
+
+  if (!previous) {
+    return null
+  }
+
+  if (previous.requestHash !== hash) {
+    throw ApiError.conflict(
+      'Idempotency key was used for another request',
+      'IDEMPOTENCY_KEY_REUSED'
+    )
+  }
+
+  return previous.response
+}
+
+async function saveReplay(
+  filter,
+  hash,
+  response,
+  session
+) {
+  await IdempotencyKey.create(
+    [{
+      ...filter,
+      requestHash: hash,
+      response,
+    }],
+    { session }
+  )
+}
+
+// ==========================================
+// CREATE APPOINTMENT
+// ==========================================
 
 export async function createAppointment({
   businessId,
@@ -68,29 +132,23 @@ export async function createAppointment({
   input,
   idempotencyKey,
 }) {
-  const customerId = String(
-    input.customerId || userId
-  )
-
-  const requestHash = hashRequest(
-    input,
-    customerId
-  )
-
-  const idempotencyFilter = {
-    businessId,
-    userId,
-    operation: 'CREATE_APPOINTMENT',
-    key: idempotencyKey,
-  }
-
   try {
     return await mongoose.connection.transaction(
       async session => {
-        // All scheduling mutations acquire this guard first.
+
+        // ======================================
+        // 1. ACQUIRE BUSINESS SCHEDULING GUARD
+        // ======================================
+
         const guard = await SchedulingGuard.updateOne(
           { businessId },
-          { $inc: { version: 1 } },
+
+          {
+            $inc: {
+              version: 1,
+            },
+          },
+
           { session }
         )
 
@@ -99,6 +157,25 @@ export async function createAppointment({
             'Business not found'
           )
         }
+
+        // ======================================
+        // 2. VERIFY ACTIVE BUSINESS
+        // ======================================
+
+        const business = await Business.findOne({
+          _id: businessId,
+          isActive: true,
+        }).session(session)
+
+        if (!business) {
+          throw ApiError.notFound(
+            'Business not found'
+          )
+        }
+
+        // ======================================
+        // 3. VERIFY AUTHENTICATED USER
+        // ======================================
 
         const actor = await User.exists({
           _id: userId,
@@ -109,37 +186,71 @@ export async function createAppointment({
           throw ApiError.unauthorized()
         }
 
-        // Only business admins can book for another user.
-        if (customerId !== String(userId)) {
-          const admin = await Membership.exists({
+        const customerId =
+          String(input.customerId || userId)
+
+        const serviceId = input.serviceId
+        const staffId = input.staffId
+        const startAt = new Date(input.startAt)
+
+        // ======================================
+        // 4. ADMIN BOOKING ON BEHALF OF CUSTOMER
+        // ======================================
+
+        if (
+          customerId.toLowerCase() !==
+          String(userId).toLowerCase()
+        ) {
+          const membership = await Membership.exists({
             businessId,
             userId,
             role: 'BUSINESS_ADMIN',
             isActive: true,
           }).session(session)
 
-          if (!admin) {
+          if (!membership) {
             throw ApiError.forbidden(
-              'You cannot book for another customer'
+              'Only administrators can book for another customer'
             )
           }
         }
 
-        // Return the original result for a safe retry.
-        const previous = await IdempotencyKey.findOne(
-          idempotencyFilter
-        ).session(session).lean()
+        // ======================================
+        // 5. IDEMPOTENCY CHECK
+        // ======================================
 
-        if (previous) {
-          if (previous.requestHash !== requestHash) {
-            throw ApiError.conflict(
-              'Idempotency key was used for another request',
-              'IDEMPOTENCY_KEY_REUSED'
-            )
-          }
+        const filter = {
+          businessId,
+          userId,
 
-          return previous.response
+          operation: 'CREATE_APPOINTMENT',
+
+          key: idempotencyKey,
         }
+
+        const hash = requestHash([
+          serviceId,
+          staffId,
+          customerId,
+          startAt.toISOString(),
+        ])
+
+        const replay = await getReplay(
+          filter,
+          hash,
+          session
+        )
+
+        // Return the original booking without
+        // generating duplicate notifications.
+
+        if (replay) {
+          return replay
+        }
+
+        // ======================================
+        // 6. VERIFY CUSTOMER
+        // ======================================
 
         const customer = await User.exists({
           _id: customerId,
@@ -148,87 +259,119 @@ export async function createAppointment({
 
         if (!customer) {
           throw ApiError.notFound(
-            'Active customer not found'
+            'Customer not found'
           )
         }
 
-        const now = new Date()
+        // ======================================
+        // 7. LOAD SCHEDULING CONTEXT
+        // ======================================
 
-        const date = localDateKey(
-          input.startAt
-        )
+        const date = localDateKey(startAt)
 
         const context = await loadSchedulingContext({
           businessId,
-          serviceId: input.serviceId,
-          staffId: input.staffId,
+          serviceId,
+          staffId,
           date,
           session,
         })
 
-        const availableSlots = generateAvailableSlots({
-          date,
+        // ======================================
+        // 8. GENERATE AVAILABLE SLOTS
+        // ======================================
+
+        const slots = generateAvailableSlots({
           ...context,
-          now,
+
+          date,
+
+          now: new Date(),
         })
 
-        const selectedSlot = availableSlots.find(
+        const selectedSlot = slots.find(
           slot =>
-            slot.startAt === input.startAt.toISOString()
+            slot.startAt === startAt.toISOString()
         )
 
         if (!selectedSlot) {
           throw ApiError.conflict(
-            'The selected appointment slot is unavailable',
+            'Selected appointment slot is unavailable',
             'SLOT_UNAVAILABLE'
           )
         }
-
-        const startAt = new Date(
-          selectedSlot.startAt
-        )
 
         const endAt = new Date(
           selectedSlot.endAt
         )
 
-        // Prevent overlapping customer appointments
-        // within the same business.
-        const customerConflict = await Appointment.exists({
-          businessId,
-          customerId,
-          status: 'CONFIRMED',
+        // ======================================
+        // 9. CUSTOMER OVERLAP PROTECTION
+        // ======================================
 
-          startAt: { $lt: endAt },
+        const customerConflict =
+          await Appointment.exists({
+            businessId,
+            customerId,
 
-          endAt: { $gt: startAt },
-        }).session(session)
+            status: 'CONFIRMED',
+
+            startAt: {
+              $lt: endAt,
+            },
+
+            endAt: {
+              $gt: startAt,
+            },
+          }).session(session)
 
         if (customerConflict) {
           throw ApiError.conflict(
-            'Customer already has an overlapping appointment',
+            'Customer has an overlapping appointment',
             'CUSTOMER_SCHEDULE_CONFLICT'
           )
         }
 
-        const [appointment] = await Appointment.create(
-          [{
-            businessId,
-            customerId,
-            staffId: context.staff._id,
-            serviceId: context.service._id,
-            bookingReference: createBookingReference(),
-            startAt,
-            endAt,
-            durationMinutes:
-              context.service.durationMinutes,
-            serviceName: context.service.name,
-            priceMinor: context.service.priceMinor,
-            status: 'CONFIRMED',
-            source: 'DIRECT',
-          }],
-          { session }
-        )
+        // ======================================
+        // 10. CREATE APPOINTMENT
+        // ======================================
+
+        const [appointment] =
+          await Appointment.create(
+            [{
+              businessId,
+              customerId,
+
+              staffId: context.staff._id,
+              serviceId: context.service._id,
+
+              bookingReference:
+                `BS-${randomBytes(8)
+                  .toString('hex')
+                  .toUpperCase()}`,
+
+              startAt,
+              endAt,
+
+              durationMinutes:
+                context.service.durationMinutes,
+
+              serviceName:
+                context.service.name,
+
+              priceMinor:
+                context.service.priceMinor,
+
+              status: 'CONFIRMED',
+
+              source: 'DIRECT',
+            }],
+            { session }
+          )
+
+        // ======================================
+        // 11. RESERVE ALL TIME BLOCKS
+        // ======================================
 
         const blocks = getTimeBlocks(
           startAt,
@@ -238,40 +381,76 @@ export async function createAppointment({
         await SlotReservation.insertMany(
           blocks.map(blockStart => ({
             businessId,
+
             staffId: context.staff._id,
+
             blockStart,
+
             reservationType: 'BOOKING',
+
             appointmentId: appointment._id,
           })),
+
           {
             session,
             ordered: true,
           }
         )
 
+        // ======================================
+        // 12. SESSION 9: NOTIFICATION + ACTIVITY
+        // ======================================
+
+        await recordEvent({
+          businessId: appointment.businessId,
+
+          actorId: userId,
+
+          recipientId:
+            appointment.customerId,
+
+          action: EVENTS.APPOINTMENT_CREATED,
+
+          entityType: 'APPOINTMENT',
+
+          entityId: appointment._id,
+
+          session,
+        })
+
+        // ======================================
+        // 13. GENERATE RESPONSE
+        // ======================================
+
         const response = appointmentView(
           appointment
         )
 
-        await IdempotencyKey.create(
-          [{
-            ...idempotencyFilter,
-            requestHash,
-            response,
-          }],
-          { session }
+        // ======================================
+        // 14. SAVE IDEMPOTENCY RESPONSE
+        // ======================================
+
+        await saveReplay(
+          filter,
+          hash,
+          response,
+          session
         )
 
         return response
       }
     )
+
   } catch (error) {
+    // MongoDB unique index prevents
+    // duplicate staff reservation blocks.
+
     if (
       error.code === 11000 &&
       error.keyPattern?.blockStart
     ) {
       throw ApiError.conflict(
-        'The selected appointment slot is unavailable',
+        'Selected appointment slot is unavailable',
         'SLOT_UNAVAILABLE'
       )
     }
@@ -280,40 +459,41 @@ export async function createAppointment({
   }
 }
 
-function applyListFilters(filter, input) {
-  if (input.status) {
-    filter.status = input.status
-  }
+// ==========================================
+// PAGINATED APPOINTMENT QUERY
+// ==========================================
 
-  if (input.staffId) {
-    if (
-      filter.staffId &&
-      String(filter.staffId) !== String(input.staffId)
-    ) {
-      throw ApiError.forbidden()
-    }
+async function paginateAppointments(
+  filter,
+  input
+) {
+  const {
+    page = 1,
+    limit = 10,
+  } = input
 
-    filter.staffId = input.staffId
-  }
+  const skip = (page - 1) * limit
 
-  return filter
-}
+  const [appointments, total] =
+    await Promise.all([
+      Appointment.find(filter)
 
-async function paginateAppointments(filter, input) {
-  const { page, limit } = input
+        .sort({
+          startAt: -1,
+          _id: -1,
+        })
 
-  const [appointments, total] = await Promise.all([
-    Appointment.find(filter)
-      .sort({ startAt: -1, _id: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean(),
+        .skip(skip)
+        .limit(limit)
+        .lean(),
 
-    Appointment.countDocuments(filter),
-  ])
+      Appointment.countDocuments(filter),
+    ])
 
   return {
-    data: appointments.map(appointmentView),
+    data: appointments.map(
+      appointmentView
+    ),
 
     pagination: {
       page,
@@ -323,17 +503,35 @@ async function paginateAppointments(filter, input) {
   }
 }
 
+// ==========================================
+// CUSTOMER APPOINTMENT HISTORY
+// ==========================================
+
 export async function listMyAppointments(
   userId,
   input
 ) {
-  const filter = applyListFilters(
-    { customerId: userId },
+  const filter = {
+    customerId: userId,
+  }
+
+  if (input.status) {
+    filter.status = input.status
+  }
+
+  if (input.staffId) {
+    filter.staffId = input.staffId
+  }
+
+  return paginateAppointments(
+    filter,
     input
   )
-
-  return paginateAppointments(filter, input)
 }
+
+// ==========================================
+// BUSINESS APPOINTMENTS
+// ==========================================
 
 export async function listBusinessAppointments(
   tenant,
@@ -343,7 +541,45 @@ export async function listBusinessAppointments(
     businessId: tenant.businessId,
   }
 
-  if (tenant.role === 'STAFF') {
+  // Verify current business membership.
+
+  const membership = await Membership.findOne({
+    businessId: tenant.businessId,
+    userId: tenant.userId,
+
+    isActive: true,
+
+    role: {
+      $in: [
+        'BUSINESS_ADMIN',
+        'STAFF',
+      ],
+    },
+  }).lean()
+
+  if (!membership) {
+    throw ApiError.forbidden()
+  }
+
+  // ========================================
+  // ADMIN ACCESS
+  // ========================================
+
+  if (
+    membership.role === 'BUSINESS_ADMIN'
+  ) {
+    if (input.staffId) {
+      filter.staffId = input.staffId
+    }
+  }
+
+  // ========================================
+  // STAFF ACCESS
+  // ========================================
+
+  else if (
+    membership.role === 'STAFF'
+  ) {
     const profile = await StaffProfile.findOne({
       businessId: tenant.businessId,
       userId: tenant.userId,
@@ -351,17 +587,44 @@ export async function listBusinessAppointments(
     }).lean()
 
     if (!profile) {
-      throw ApiError.forbidden()
+      throw ApiError.forbidden(
+        'Active staff profile required'
+      )
+    }
+
+    // Staff can only view appointments
+    // assigned to their own profile.
+
+    if (
+      input.staffId &&
+      String(input.staffId).toLowerCase() !==
+      String(profile._id)
+    ) {
+      throw ApiError.forbidden(
+        'You cannot access another staff member’s appointments'
+      )
     }
 
     filter.staffId = profile._id
   }
 
+  else {
+    throw ApiError.forbidden()
+  }
+
+  if (input.status) {
+    filter.status = input.status
+  }
+
   return paginateAppointments(
-    applyListFilters(filter, input),
+    filter,
     input
   )
 }
+
+// ==========================================
+// GET APPOINTMENT DETAILS
+// ==========================================
 
 export async function getAppointmentDetails({
   businessId,
@@ -379,10 +642,23 @@ export async function getAppointmentDetails({
     )
   }
 
-  // Customers can view their own bookings.
-  if (String(appointment.customerId) === String(userId)) {
-    return appointmentView(appointment)
+  // ========================================
+  // CUSTOMER ACCESS
+  // ========================================
+
+  const isCustomer =
+    String(appointment.customerId) ===
+    String(userId)
+
+  if (isCustomer) {
+    return appointmentView(
+      appointment
+    )
   }
+
+  // ========================================
+  // BUSINESS MEMBERSHIP
+  // ========================================
 
   const membership = await Membership.findOne({
     businessId,
@@ -390,22 +666,45 @@ export async function getAppointmentDetails({
     isActive: true,
   }).lean()
 
-  if (membership?.role === 'BUSINESS_ADMIN') {
-    return appointmentView(appointment)
+  if (!membership) {
+    throw ApiError.notFound(
+      'Appointment not found'
+    )
   }
 
-  if (membership?.role === 'STAFF') {
-    const assignedStaff = await StaffProfile.exists({
+  // ========================================
+  // ADMIN ACCESS
+  // ========================================
+
+  if (
+    membership.role === 'BUSINESS_ADMIN'
+  ) {
+    return appointmentView(
+      appointment
+    )
+  }
+
+  // ========================================
+  // ASSIGNED STAFF ACCESS
+  // ========================================
+
+  if (membership.role === 'STAFF') {
+    const profile = await StaffProfile.exists({
       _id: appointment.staffId,
       businessId,
       userId,
       isActive: true,
     })
 
-    if (assignedStaff) {
-      return appointmentView(appointment)
+    if (profile) {
+      return appointmentView(
+        appointment
+      )
     }
   }
+
+  // Hide appointment existence from
+  // unauthorized users.
 
   throw ApiError.notFound(
     'Appointment not found'

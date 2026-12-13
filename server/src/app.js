@@ -5,41 +5,26 @@ import helmet from 'helmet'
 import morgan from 'morgan'
 import cookieParser from 'cookie-parser'
 
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { env } from './config/env.js'
 import { isDatabaseConnected } from './config/db.js'
 
 import { ApiResponse } from './utils/ApiResponse.js'
 
-// MIDDLEWARE
-
 import { requestId } from './middleware/requestId.js'
-
-import {
-  createApiLimiter,
-} from './middleware/rateLimiter.js'
+import { createApiLimiter } from './middleware/rateLimiter.js'
 
 import {
   notFound,
   errorHandler,
 } from './middleware/errorHandler.js'
 
-// ROUTERS
-
-import {
-  createAuthRouter,
-} from './routes/auth.routes.js'
-
-import {
-  createUserRouter,
-} from './routes/user.routes.js'
-
-import {
-  createBusinessRouter,
-} from './routes/business.routes.js'
-
-import {
-  createCatalogRouter,
-} from './routes/catalog.routes.js'
+import { createAuthRouter } from './routes/auth.routes.js'
+import { createUserRouter } from './routes/user.routes.js'
+import { createBusinessRouter } from './routes/business.routes.js'
+import { createCatalogRouter } from './routes/catalog.routes.js'
 
 import {
   createAppointmentRouter,
@@ -55,28 +40,69 @@ import {
   createMyWaitlistRouter,
 } from './routes/waitlist.routes.js'
 
-// ==========================================
-// CREATE EXPRESS APPLICATION
-// ==========================================
+import {
+  createNotificationRouter,
+  createDashboardRouter,
+} from './routes/dashboard.routes.js'
+
+// PRODUCTION FRONTEND PATH
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+const clientDist = path.resolve(
+  __dirname,
+  '../../client/dist'
+)
 
 export function createApp({
   rateLimitMax = 300,
 } = {}) {
   const app = express()
 
+  const isProduction =
+    env.NODE_ENV === 'production'
+
   app.disable('x-powered-by')
 
-  // REQUEST IDENTIFICATION
+  if (isProduction) {
+    // Initial single-proxy configuration.
+    // Verify client IP handling on the hosting platform.
+    app.set('trust proxy', 1)
+  }
 
   app.use(requestId)
 
-  // SECURITY
+  // SECURITY HEADERS
 
-  app.use(helmet())
+  if (isProduction) {
+    const origin = new URL(env.CLIENT_URL).origin
+
+    const socketOrigin = origin.replace(
+      /^http/,
+      'ws'
+    )
+
+    app.use(
+      helmet({
+        contentSecurityPolicy: {
+          directives: {
+            connectSrc: [
+              "'self'",
+              origin,
+              socketOrigin,
+            ],
+          },
+        },
+      })
+    )
+  } else {
+    app.use(helmet())
+  }
 
   app.use(
     cors({
-      origin: env.CLIENT_URL,
+      origin: new URL(env.CLIENT_URL).origin,
       credentials: true,
       exposedHeaders: ['X-Request-Id'],
     })
@@ -97,14 +123,14 @@ export function createApp({
     )
   }
 
-  // RATE LIMITING
+  // API RATE LIMITING
 
   app.use(
     '/api',
     createApiLimiter(rateLimitMax)
   )
 
-  // REQUEST BODY PARSING
+  // BODY PARSING
 
   app.use(
     express.json({
@@ -121,17 +147,19 @@ export function createApp({
 
   app.use(cookieParser())
 
-  // ==========================================
-  // SYSTEM ENDPOINTS
-  // ==========================================
+  // DEVELOPMENT ROOT ENDPOINT
 
-  app.get('/', (req, res) => {
-    return res.status(200).json({
-      success: true,
-      message: 'Welcome to BookSync API',
-      version: '1.0.0',
+  if (!isProduction) {
+    app.get('/', (req, res) => {
+      return res.status(200).json({
+        success: true,
+        message: 'Welcome to BookSync API',
+        version: '1.0.0',
+      })
     })
-  })
+  }
+
+  // HEALTH CHECK
 
   app.get('/api/v1/health', (req, res) => {
     return ApiResponse.success(res, {
@@ -140,6 +168,8 @@ export function createApp({
       timestamp: new Date().toISOString(),
     })
   })
+
+  // DATABASE READINESS
 
   app.get('/api/v1/ready', (req, res) => {
     const isReady = isDatabaseConnected()
@@ -163,9 +193,7 @@ export function createApp({
     })
   })
 
-  // ==========================================
   // AUTHENTICATION AND USER ROUTES
-  // ==========================================
 
   app.use(
     '/api/v1/auth',
@@ -177,46 +205,39 @@ export function createApp({
     createUserRouter()
   )
 
-  // ==========================================
   // BUSINESS ROUTES
-  // ==========================================
 
   app.use(
     '/api/v1/businesses',
     createBusinessRouter()
   )
 
-  // SERVICES AND STAFF
-
   app.use(
     '/api/v1/businesses',
     createCatalogRouter()
   )
-
-  // AVAILABILITY AND APPOINTMENTS
 
   app.use(
     '/api/v1/businesses',
     createAppointmentRouter()
   )
 
-  // CANCELLATION AND RESCHEDULING
-
   app.use(
     '/api/v1/businesses',
     createLifecycleRouter()
   )
-
-  // AUTOMATED WAITLIST
 
   app.use(
     '/api/v1/businesses',
     createWaitlistRouter()
   )
 
-  // ==========================================
+  app.use(
+    '/api/v1/businesses',
+    createDashboardRouter()
+  )
+
   // CUSTOMER ROUTES
-  // ==========================================
 
   app.use(
     '/api/v1/me',
@@ -228,12 +249,59 @@ export function createApp({
     createMyWaitlistRouter()
   )
 
-  // ==========================================
+  app.use(
+    '/api/v1/me',
+    createNotificationRouter()
+  )
+
+  // UNKNOWN API ROUTES MUST RETURN JSON ERRORS
+
+  app.use('/api', notFound)
+
+  // PRODUCTION REACT APPLICATION
+
+  if (isProduction) {
+    app.use(
+      express.static(clientDist, {
+        index: false,
+        dotfiles: 'deny',
+
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader(
+              'Cache-Control',
+              'no-cache'
+            )
+          }
+        },
+      })
+    )
+
+    // React Router fallback.
+    // Enables direct navigation and page refresh.
+
+    app.get('/{*splat}', (req, res, next) => {
+      if (
+        path.extname(req.path) ||
+        !req.accepts('html')
+      ) {
+        return next()
+      }
+
+      res.setHeader(
+        'Cache-Control',
+        'no-cache'
+      )
+
+      return res.sendFile(
+        path.join(clientDist, 'index.html')
+      )
+    })
+  }
+
   // GLOBAL ERROR HANDLING
-  // ==========================================
 
   app.use(notFound)
-
   app.use(errorHandler)
 
   return app

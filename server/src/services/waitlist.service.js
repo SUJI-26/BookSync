@@ -36,6 +36,9 @@ import {
   appointmentView,
 } from './appointment.service.js'
 
+import { recordEvent } from './event.service.js'
+import { EVENTS } from '../utils/eventTypes.js'
+
 // ==========================================
 // RESPONSE UTILITIES
 // ==========================================
@@ -67,7 +70,6 @@ function entryView(entry) {
 function offerView(offer) {
   return {
     id: String(offer._id),
-
     businessId: String(offer.businessId),
 
     waitlistEntryId:
@@ -184,6 +186,7 @@ export async function joinWaitlist({
         }
 
         // Verify optional staff preference.
+
         if (input.staffId) {
           await loadSchedulingContext({
             businessId,
@@ -194,7 +197,8 @@ export async function joinWaitlist({
           })
         }
 
-        // Close stale waiting entries before checking uniqueness.
+        // Close obsolete waiting entries.
+
         await WaitlistEntry.updateMany(
           {
             businessId,
@@ -249,6 +253,22 @@ export async function joinWaitlist({
           { session }
         )
 
+        // SESSION 9: WAITLIST JOINED EVENT
+
+        await recordEvent({
+          businessId,
+
+          actorId: userId,
+          recipientId: userId,
+
+          action: EVENTS.WAITLIST_JOINED,
+
+          entityType: 'WAITLIST',
+          entityId: entry._id,
+
+          session,
+        })
+
         return entryView(entry)
       }
     )
@@ -290,7 +310,9 @@ export async function listMyOffers(userId) {
   return offers.map(offerView)
 }
 
-export async function listBusinessWaitlist(businessId) {
+export async function listBusinessWaitlist(
+  businessId
+) {
   const entries = await WaitlistEntry.find({
     businessId,
     active: true,
@@ -342,6 +364,22 @@ export async function withdrawWaitlist({
       entry.active = false
 
       await entry.save({ session })
+
+      // SESSION 9: WAITLIST WITHDRAWN EVENT
+
+      await recordEvent({
+        businessId,
+
+        actorId: userId,
+        recipientId: userId,
+
+        action: EVENTS.WAITLIST_WITHDRAWN,
+
+        entityType: 'WAITLIST',
+        entityId: entry._id,
+
+        session,
+      })
 
       return entryView(entry)
     }
@@ -414,7 +452,8 @@ export async function offerReleasedSlot({
 
   const date = localDateKey(slot.startAt)
 
-  // Locate all matching waitlist entries in FIFO order.
+  // Locate matching customers in FIFO order.
+
   const filter = {
     businessId: slot.businessId,
     serviceId: slot.serviceId,
@@ -479,8 +518,9 @@ export async function offerReleasedSlot({
     throw error
   }
 
-  // This MVP transfers a complete released interval
-  // only when its duration matches the current service.
+  // Require a complete interval matching
+  // the current service duration.
+
   if (
     context.service.durationMinutes !==
     slot.durationMinutes
@@ -488,7 +528,8 @@ export async function offerReleasedSlot({
     return false
   }
 
-  // Ignore only the reservations being transferred.
+  // Ignore only the blocks being transferred.
+
   const sourceIds = new Set(
     sourceRows.map(row => String(row._id))
   )
@@ -516,6 +557,7 @@ export async function offerReleasedSlot({
   if (!matchesSlot) return false
 
   // Select the first eligible customer.
+
   for (const candidate of candidates) {
     if (!matchesWaitlistEntry(candidate, slot)) {
       continue
@@ -535,7 +577,8 @@ export async function offerReleasedSlot({
       continue
     }
 
-    // Skip customers with overlapping appointments.
+    // Skip overlapping confirmed appointments.
+
     const existingBooking = await Appointment.exists({
       businessId: slot.businessId,
 
@@ -549,7 +592,8 @@ export async function offerReleasedSlot({
 
     if (existingBooking) continue
 
-    // Avoid overlapping pending offers for the same customer.
+    // Skip overlapping pending offers.
+
     const existingOffer =
       await AppointmentOffer.exists({
         businessId: slot.businessId,
@@ -573,6 +617,8 @@ export async function offerReleasedSlot({
     )
 
     if (!deadline) return false
+
+    // Create appointment offer.
 
     const [offer] = await AppointmentOffer.create(
       [{
@@ -603,8 +649,9 @@ export async function offerReleasedSlot({
       { session }
     )
 
-    // Transfer existing reservation blocks to the offer.
-    // No deletion and reinsertion of the same unique keys.
+    // Transfer existing reservation blocks
+    // directly into a temporary HOLD.
+
     const transferred =
       await SlotReservation.updateMany(
         sourceFilter,
@@ -639,6 +686,22 @@ export async function offerReleasedSlot({
 
     await candidate.save({ session })
 
+    // SESSION 9: OFFER CREATED EVENT
+
+    await recordEvent({
+      businessId: slot.businessId,
+
+      actorId: null,
+      recipientId: candidate.customerId,
+
+      action: EVENTS.OFFER_CREATED,
+
+      entityType: 'OFFER',
+      entityId: offer._id,
+
+      session,
+    })
+
     return true
   }
 
@@ -668,7 +731,8 @@ export async function acceptOffer({
         throw ApiError.notFound('Offer not found')
       }
 
-      // Repeated acceptance returns the existing booking.
+      // Return existing booking on repeated acceptance.
+
       if (offer.status === 'ACCEPTED') {
         const existing = await Appointment.findOne({
           offerId: offer._id,
@@ -717,8 +781,10 @@ export async function acceptOffer({
         _id: offer.waitlistEntryId,
         businessId,
         customerId: userId,
+
         status: 'OFFERED',
         active: true,
+
         currentOfferId: offer._id,
       }).session(session)
 
@@ -728,14 +794,19 @@ export async function acceptOffer({
         )
       }
 
-      // Verify that business, staff and service remain active.
+      // Verify active business, service and staff.
+
       await loadSchedulingContext({
         businessId,
         serviceId: offer.serviceId,
         staffId: offer.staffId,
+
         date: localDateKey(offer.startAt),
+
         session,
       })
+
+      // Check overlapping customer bookings.
 
       const conflict = await Appointment.exists({
         businessId,
@@ -757,8 +828,10 @@ export async function acceptOffer({
 
       const sourceFilter = {
         businessId,
+
         staffId: offer.staffId,
         offerId: offer._id,
+
         reservationType: 'HOLD',
       }
 
@@ -768,13 +841,16 @@ export async function acceptOffer({
         session
       )
 
-      // Recheck deadline immediately before acceptance.
+      // Recheck expiry before accepting.
+
       if (isOfferExpired(offer)) {
         throw ApiError.conflict(
           'This appointment offer has expired',
           'OFFER_EXPIRED'
         )
       }
+
+      // Create confirmed appointment.
 
       const [appointment] = await Appointment.create(
         [{
@@ -794,8 +870,11 @@ export async function acceptOffer({
           durationMinutes:
             offer.durationMinutes,
 
-          serviceName: offer.serviceName,
-          priceMinor: offer.priceMinor,
+          serviceName:
+            offer.serviceName,
+
+          priceMinor:
+            offer.priceMinor,
 
           status: 'CONFIRMED',
           source: 'WAITLIST',
@@ -805,7 +884,8 @@ export async function acceptOffer({
         { session }
       )
 
-      // Convert HOLD blocks directly into BOOKING blocks.
+      // Convert HOLD blocks into BOOKING blocks.
+
       const converted =
         await SlotReservation.updateMany(
           sourceFilter,
@@ -832,7 +912,9 @@ export async function acceptOffer({
       }
 
       offer.status = 'ACCEPTED'
+
       offer.closedAt = new Date()
+
       offer.appointmentId = appointment._id
 
       await offer.save({ session })
@@ -841,6 +923,22 @@ export async function acceptOffer({
       entry.active = false
 
       await entry.save({ session })
+
+      // SESSION 9: OFFER ACCEPTED EVENT
+
+      await recordEvent({
+        businessId,
+
+        actorId: userId,
+        recipientId: userId,
+
+        action: EVENTS.OFFER_ACCEPTED,
+
+        entityType: 'APPOINTMENT',
+        entityId: appointment._id,
+
+        session,
+      })
 
       return appointmentView(appointment)
     }
@@ -878,8 +976,10 @@ async function closeOfferAndRecover({
 
   const sourceFilter = {
     businessId: offer.businessId,
+
     staffId: offer.staffId,
     offerId: offer._id,
+
     reservationType: 'HOLD',
   }
 
@@ -890,6 +990,7 @@ async function closeOfferAndRecover({
   )
 
   offer.status = status
+
   offer.closedAt = new Date()
 
   await offer.save({ session })
@@ -899,7 +1000,29 @@ async function closeOfferAndRecover({
 
   await entry.save({ session })
 
-  // Try transferring the hold to the next customer.
+  // SESSION 9: OFFER DECLINED / EXPIRED EVENT
+
+  await recordEvent({
+    businessId: offer.businessId,
+
+    actorId: status === 'DECLINED'
+      ? offer.customerId
+      : null,
+
+    recipientId: offer.customerId,
+
+    action: status === 'DECLINED'
+      ? EVENTS.OFFER_DECLINED
+      : EVENTS.OFFER_EXPIRED,
+
+    entityType: 'OFFER',
+    entityId: offer._id,
+
+    session,
+  })
+
+  // Transfer the hold to the next customer.
+
   const recovered = await offerReleasedSlot({
     slot: offer,
     sourceFilter,
@@ -909,7 +1032,8 @@ async function closeOfferAndRecover({
     skipCustomerId: offer.customerId,
   })
 
-  // No suitable candidate: release the slot publicly.
+  // Release publicly if no candidate is eligible.
+
   if (!recovered) {
     const released =
       await SlotReservation.deleteMany(
@@ -926,6 +1050,7 @@ async function closeOfferAndRecover({
 
   return {
     offer: offerView(offer),
+
     transferredToNextCustomer: recovered,
   }
 }
@@ -952,6 +1077,8 @@ export async function declineOffer({
       if (!offer) {
         throw ApiError.notFound('Offer not found')
       }
+
+      // Prevent duplicate decline processing.
 
       if (
         offer.status === 'DECLINED' ||
@@ -1000,6 +1127,7 @@ export async function expireOffer(
       const offer = await AppointmentOffer.findOne({
         _id: offerId,
         businessId,
+
         status: 'PENDING',
 
         expiresAt: {
@@ -1007,13 +1135,15 @@ export async function expireOffer(
         },
       }).session(session)
 
-      // Another request may already have processed it.
+      // Another request may have processed it.
+
       if (!offer) return false
 
       await closeOfferAndRecover({
         offer,
         business,
         session,
+
         status: 'EXPIRED',
       })
 
@@ -1047,16 +1177,20 @@ export async function expireDueOffers() {
       )
 
       if (expired) processed++
+
     } catch (error) {
       console.error({
         event: 'WAITLIST_EXPIRY_FAILED',
+
         offerId: String(offer._id),
+
         error: error.name,
       })
     }
   }
 
-  // Housekeeping: close obsolete entries with no hold.
+  // Housekeeping: expire obsolete waiting entries.
+
   await WaitlistEntry.updateMany(
     {
       status: 'WAITING',
@@ -1066,6 +1200,7 @@ export async function expireDueOffers() {
         $lte: new Date(),
       },
     },
+
     {
       $set: {
         status: 'EXPIRED',

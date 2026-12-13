@@ -5,30 +5,29 @@ import {
 export function startWaitlistJob(
   intervalMs = 30000
 ) {
-  let running = false
   let stopped = false
+  let activeRun = null
 
-  async function execute() {
-    if (running || stopped) return
+  function execute() {
+    if (stopped || activeRun) return
 
-    running = true
-
-    try {
-      const processed = await expireDueOffers()
-
-      if (processed > 0) {
-        console.log(
-          `Waitlist worker expired ${processed} offer(s)`
-        )
-      }
-    } catch (error) {
-      console.error({
-        event: 'WAITLIST_JOB_FAILED',
-        error: error.name,
+    activeRun = expireDueOffers()
+      .then(processed => {
+        if (processed > 0) {
+          console.log(
+            `Waitlist worker expired ${processed} offer(s)`
+          )
+        }
       })
-    } finally {
-      running = false
-    }
+      .catch(error => {
+        console.error({
+          event: 'WAITLIST_JOB_FAILED',
+          error: error.name,
+        })
+      })
+      .finally(() => {
+        activeRun = null
+      })
   }
 
   const timer = setInterval(
@@ -38,15 +37,18 @@ export function startWaitlistJob(
 
   timer.unref()
 
-  // Recover expired offers immediately on startup.
-  void execute()
+  execute()
 
   console.log('Waitlist expiry worker started')
 
-  return function stopWaitlistJob() {
+  return async function stopWaitlistJob() {
     stopped = true
 
     clearInterval(timer)
+
+    if (activeRun) {
+      await activeRun
+    }
 
     console.log('Waitlist expiry worker stopped')
   }

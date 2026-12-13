@@ -1,4 +1,6 @@
 
+import { createServer } from 'node:http'
+
 import { env } from './config/env.js'
 import app from './app.js'
 
@@ -7,73 +9,45 @@ import {
   disconnectDB,
 } from './config/db.js'
 
-// DATABASE MODELS
-
 import { User } from './models/User.js'
 import { Session } from './models/Session.js'
-
 import { Business } from './models/Business.js'
 import { Membership } from './models/Membership.js'
-
-import {
-  SchedulingGuard,
-} from './models/SchedulingGuard.js'
-
+import { SchedulingGuard } from './models/SchedulingGuard.js'
 import { Service } from './models/Service.js'
-
-import {
-  StaffProfile,
-} from './models/StaffProfile.js'
+import { StaffProfile } from './models/StaffProfile.js'
 
 import {
   AvailabilityException,
 } from './models/AvailabilityException.js'
 
-import {
-  Appointment,
-} from './models/Appointment.js'
+import { Appointment } from './models/Appointment.js'
+import { SlotReservation } from './models/SlotReservation.js'
+import { IdempotencyKey } from './models/IdempotencyKey.js'
+import { WaitlistEntry } from './models/WaitlistEntry.js'
+import { AppointmentOffer } from './models/AppointmentOffer.js'
 
-import {
-  SlotReservation,
-} from './models/SlotReservation.js'
-
-import {
-  IdempotencyKey,
-} from './models/IdempotencyKey.js'
-
-import {
-  WaitlistEntry,
-} from './models/WaitlistEntry.js'
-
-import {
-  AppointmentOffer,
-} from './models/AppointmentOffer.js'
-
-// BACKGROUND JOBS
+import { Notification } from './models/Notification.js'
+import { ActivityLog } from './models/ActivityLog.js'
 
 import {
   startWaitlistJob,
 } from './jobs/waitlist.job.js'
 
-// SERVER STATE
+import {
+  createRealtimeServer,
+} from './config/socket.js'
 
 const PORT = env.PORT
 
 let server
+let realtime
 let isShuttingDown = false
 let stopWaitlistJob = () => {}
 
-// ==========================================
-// START SERVER
-// ==========================================
-
 async function startServer() {
   try {
-    // Connect to MongoDB.
-
     await connectDB()
-
-    // Initialize all database indexes.
 
     await Promise.all([
       User.createIndexes(),
@@ -89,37 +63,36 @@ async function startServer() {
       IdempotencyKey.createIndexes(),
       WaitlistEntry.createIndexes(),
       AppointmentOffer.createIndexes(),
+      Notification.createIndexes(),
+      ActivityLog.createIndexes(),
     ])
 
     console.log('Database indexes initialized')
 
-    // Start Express HTTP server.
+    // Express and Socket.IO share this server.
 
-    server = app.listen(PORT, () => {
-      console.log('-----------------------------------')
-      console.log('BookSync Backend')
-      console.log(`Environment: ${env.NODE_ENV}`)
-      console.log(`Server: http://localhost:${PORT}`)
-      console.log('-----------------------------------')
+    server = createServer(app)
 
-      // Start background waitlist recovery worker.
+    realtime = createRealtimeServer(server)
 
-      stopWaitlistJob = startWaitlistJob()
-    })
-
-    // Handle HTTP server errors.
-
-    server.on('error', async error => {
+    server.on('error', error => {
       console.error(
         'HTTP server error:',
         error.code || error.name
       )
 
-      stopWaitlistJob()
+      void shutdown('HTTP_ERROR', 1)
+    })
 
-      await disconnectDB().catch(() => {})
+    server.listen(PORT, () => {
+      console.log('-----------------------------------')
+      console.log('BookSync Backend')
+      console.log(`Environment: ${env.NODE_ENV}`)
+      console.log(`Server: http://localhost:${PORT}`)
+      console.log('Socket path: /api/v1/socket.io')
+      console.log('-----------------------------------')
 
-      process.exit(1)
+      stopWaitlistJob = startWaitlistJob()
     })
 
   } catch (error) {
@@ -129,19 +102,11 @@ async function startServer() {
       codeName: error.codeName,
     })
 
-    stopWaitlistJob()
-
-    await disconnectDB().catch(() => {})
-
-    process.exit(1)
+    await shutdown('STARTUP_ERROR', 1)
   }
 }
 
-// ==========================================
-// GRACEFUL SHUTDOWN
-// ==========================================
-
-async function shutdown(signal) {
+async function shutdown(signal, exitCode = 0) {
   if (isShuttingDown) return
 
   isShuttingDown = true
@@ -152,32 +117,26 @@ async function shutdown(signal) {
 
   const timeout = setTimeout(() => {
     console.error('Graceful shutdown timed out')
-
     process.exit(1)
   }, 10000)
 
   timeout.unref()
 
   try {
-    // Prevent new background job executions.
+    await stopWaitlistJob()
 
-    stopWaitlistJob()
+    if (realtime) {
+      // Socket.IO closes its attached HTTP server.
+      await realtime.close()
 
-    // Stop accepting HTTP requests.
-
-    if (server) {
+    } else if (server?.listening) {
       await new Promise((resolve, reject) => {
         server.close(error => {
-          if (error) {
-            reject(error)
-          } else {
-            resolve()
-          }
+          if (error) reject(error)
+          else resolve()
         })
       })
     }
-
-    // Close MongoDB connection.
 
     await disconnectDB()
 
@@ -185,7 +144,7 @@ async function shutdown(signal) {
 
     console.log('BookSync shutdown completed')
 
-    process.exit(0)
+    process.exit(exitCode)
 
   } catch (error) {
     console.error(
@@ -197,14 +156,7 @@ async function shutdown(signal) {
   }
 }
 
-// ==========================================
-// PROCESS SIGNALS
-// ==========================================
-
 process.on('SIGINT', () => shutdown('SIGINT'))
-
 process.on('SIGTERM', () => shutdown('SIGTERM'))
-
-// START APPLICATION
 
 startServer()
