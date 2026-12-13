@@ -10,6 +10,13 @@ import {
   SchedulingGuard,
 } from './models/SchedulingGuard.js'
 
+import { Service } from './models/Service.js'
+import { StaffProfile } from './models/StaffProfile.js'
+
+import {
+  AvailabilityException,
+} from './models/AvailabilityException.js'
+
 
 
 
@@ -21,13 +28,18 @@ let isShuttingDown = false
 async function startServer() {
   try {
     await connectDB()
-await Promise.all([
+   await Promise.all([
   User.createIndexes(),
   Session.createIndexes(),
   Business.createIndexes(),
   Membership.createIndexes(),
   SchedulingGuard.createIndexes(),
+  Service.createIndexes(),
+  StaffProfile.createIndexes(),
+  AvailabilityException.createIndexes(),
 ])
+
+console.log('Database indexes initialized')
 
 console.log('Database indexes initialized')
 

@@ -14,6 +14,10 @@ import { requestId } from './middleware/requestId.js'
 import { createApiLimiter } from './middleware/rateLimiter.js'
 
 import {
+  createCatalogRouter,
+} from './routes/catalog.routes.js'
+
+import {
   notFound,
   errorHandler,
 } from './middleware/errorHandler.js'
@@ -104,6 +108,8 @@ export function createApp({ rateLimitMax = 300 } = {}) {
   app.use('/api/v1/users', createUserRouter())
 
   app.use('/api/v1/businesses', createBusinessRouter())
+
+  app.use('/api/v1/businesses', createCatalogRouter())
 
   // Future business routes
 
