@@ -15,6 +15,10 @@ import {
 
 import { ApiError } from '../utils/ApiError.js'
 
+import {
+  assertNoFutureReservations,
+} from './scheduleProtection.service.js'
+
 export function publicBusiness(business) {
   return {
     id: String(business._id),
@@ -202,8 +206,14 @@ export async function updateBusiness(
       if (!membership) {
         throw ApiError.forbidden()
       }
-
       const { settings, ...profile } = input
+
+if (input.operatingHours) {
+  await assertNoFutureReservations({
+    businessId,
+    session,
+  })
+}
 
       const updates = { ...profile }
 

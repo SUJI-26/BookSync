@@ -16,10 +16,18 @@ import {
 import { BUSINESS_ROLES } from '../constants/business.js'
 import { ApiError } from '../utils/ApiError.js'
 
+import {
+  assertNoFutureReservations,
+  assertServiceCanDeactivate,
+  assertNoBlockConflict,
+} from './scheduleProtection.service.js'
+
 const ADMIN = BUSINESS_ROLES.ADMIN
 const STAFF = BUSINESS_ROLES.STAFF
 
 const SCHEDULE_ROLES = [ADMIN, STAFF]
+
+// RESPONSE UTILITIES
 
 function serviceView(service) {
   return {
@@ -55,6 +63,8 @@ function staffView(profile, privateFields = false) {
 
   return result
 }
+
+// INTERNAL HELPERS
 
 async function requireActiveBusiness(businessId) {
   const exists = await Business.exists({
@@ -118,7 +128,9 @@ function ensureStaffAccess(profile, tenant, role) {
   }
 }
 
+// ==========================================
 // SERVICES
+// ==========================================
 
 export async function createService(tenant, input) {
   return withSchedulingGuard(
@@ -192,6 +204,16 @@ export async function deactivateService(tenant, id) {
   return withSchedulingGuard(
     tenant,
     async session => {
+
+      // PROTECTION 1:
+      // Prevent deactivation when appointments or holds exist.
+
+      await assertServiceCanDeactivate({
+        businessId: tenant.businessId,
+        serviceId: id,
+        session,
+      })
+
       const service = await Service.findOneAndUpdate(
         {
           _id: id,
@@ -208,7 +230,8 @@ export async function deactivateService(tenant, id) {
         throw ApiError.notFound('Service not found')
       }
 
-      // Prevent inactive services from remaining assigned.
+      // Remove inactive service assignments.
+
       await StaffProfile.updateMany(
         { businessId: tenant.businessId },
         { $pull: { serviceIds: service._id } },
@@ -220,7 +243,9 @@ export async function deactivateService(tenant, id) {
   )
 }
 
+// ==========================================
 // STAFF PROFILES
+// ==========================================
 
 export async function createStaff(tenant, input) {
   try {
@@ -257,6 +282,7 @@ export async function createStaff(tenant, input) {
             userId: input.userId,
             designation: input.designation,
             serviceIds: input.serviceIds,
+
             workingHours: business.operatingHours.map(
               item => ({
                 day: item.day,
@@ -265,6 +291,7 @@ export async function createStaff(tenant, input) {
                 close: item.close,
               })
             ),
+
             breakTimes: [],
           }],
           { session }
@@ -302,7 +329,9 @@ export async function listStaff(
       businessId,
       role: STAFF,
       isActive: true,
-    }).select('userId').lean()
+    })
+      .select('userId')
+      .lean()
 
     filter.isActive = true
 
@@ -375,6 +404,16 @@ export async function updateStaff(
       )
 
       if (input.serviceIds) {
+
+        // PROTECTION 2:
+        // Prevent service assignment changes when reservations exist.
+
+        await assertNoFutureReservations({
+          businessId: tenant.businessId,
+          staffId: profile._id,
+          session,
+        })
+
         await verifyServices(
           tenant.businessId,
           input.serviceIds,
@@ -401,6 +440,16 @@ export async function deactivateStaff(tenant, id) {
   return withSchedulingGuard(
     tenant,
     async session => {
+
+      // PROTECTION 3:
+      // Prevent staff deactivation with future reservations.
+
+      await assertNoFutureReservations({
+        businessId: tenant.businessId,
+        staffId: id,
+        session,
+      })
+
       const profile = await StaffProfile.findOneAndUpdate(
         {
           _id: id,
@@ -425,7 +474,9 @@ export async function deactivateStaff(tenant, id) {
   )
 }
 
+// ==========================================
 // WORKING HOURS AND BREAKS
+// ==========================================
 
 export async function updateAvailability(
   tenant,
@@ -446,6 +497,15 @@ export async function updateAvailability(
         tenant,
         membership.role
       )
+
+      // PROTECTION 4:
+      // Prevent schedule changes when reservations exist.
+
+      await assertNoFutureReservations({
+        businessId: tenant.businessId,
+        staffId: profile._id,
+        session,
+      })
 
       for (const hours of input.workingHours) {
         if (!hours.isOpen) continue
@@ -482,7 +542,9 @@ export async function updateAvailability(
   )
 }
 
+// ==========================================
 // AVAILABILITY EXCEPTIONS
+// ==========================================
 
 export async function createBlock(
   tenant,
@@ -509,6 +571,17 @@ export async function createBlock(
           'Blocked period must start in the future'
         )
       }
+
+      // PROTECTION 5:
+      // Prevent leave or breaks from overlapping reservations.
+
+      await assertNoBlockConflict({
+        businessId: tenant.businessId,
+        staffId: profile._id,
+        startAt: input.startAt,
+        endAt: input.endAt,
+        session,
+      })
 
       const existing = await AvailabilityException.exists({
         businessId: tenant.businessId,

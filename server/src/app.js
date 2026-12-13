@@ -10,31 +10,67 @@ import { isDatabaseConnected } from './config/db.js'
 
 import { ApiResponse } from './utils/ApiResponse.js'
 
+// MIDDLEWARE
+
 import { requestId } from './middleware/requestId.js'
-import { createApiLimiter } from './middleware/rateLimiter.js'
 
 import {
-  createCatalogRouter,
-} from './routes/catalog.routes.js'
+  createApiLimiter,
+} from './middleware/rateLimiter.js'
 
 import {
   notFound,
   errorHandler,
 } from './middleware/errorHandler.js'
 
+// ROUTERS
+
+import {
+  createAuthRouter,
+} from './routes/auth.routes.js'
+
+import {
+  createUserRouter,
+} from './routes/user.routes.js'
+
 import {
   createBusinessRouter,
 } from './routes/business.routes.js'
 
-import { createAuthRouter } from './routes/auth.routes.js'
-import { createUserRouter } from './routes/user.routes.js'
+import {
+  createCatalogRouter,
+} from './routes/catalog.routes.js'
 
-export function createApp({ rateLimitMax = 300 } = {}) {
+import {
+  createAppointmentRouter,
+  createMyAppointmentRouter,
+} from './routes/appointment.routes.js'
+
+import {
+  createLifecycleRouter,
+} from './routes/lifecycle.routes.js'
+
+import {
+  createWaitlistRouter,
+  createMyWaitlistRouter,
+} from './routes/waitlist.routes.js'
+
+// ==========================================
+// CREATE EXPRESS APPLICATION
+// ==========================================
+
+export function createApp({
+  rateLimitMax = 300,
+} = {}) {
   const app = express()
 
   app.disable('x-powered-by')
 
+  // REQUEST IDENTIFICATION
+
   app.use(requestId)
+
+  // SECURITY
 
   app.use(helmet())
 
@@ -45,6 +81,8 @@ export function createApp({ rateLimitMax = 300 } = {}) {
       exposedHeaders: ['X-Request-Id'],
     })
   )
+
+  // REQUEST LOGGING
 
   if (env.NODE_ENV !== 'test') {
     app.use(
@@ -59,9 +97,20 @@ export function createApp({ rateLimitMax = 300 } = {}) {
     )
   }
 
-  app.use('/api', createApiLimiter(rateLimitMax))
+  // RATE LIMITING
 
-  app.use(express.json({ limit: '100kb' }))
+  app.use(
+    '/api',
+    createApiLimiter(rateLimitMax)
+  )
+
+  // REQUEST BODY PARSING
+
+  app.use(
+    express.json({
+      limit: '100kb',
+    })
+  )
 
   app.use(
     express.urlencoded({
@@ -71,6 +120,10 @@ export function createApp({ rateLimitMax = 300 } = {}) {
   )
 
   app.use(cookieParser())
+
+  // ==========================================
+  // SYSTEM ENDPOINTS
+  // ==========================================
 
   app.get('/', (req, res) => {
     return res.status(200).json({
@@ -93,27 +146,94 @@ export function createApp({ rateLimitMax = 300 } = {}) {
 
     return res.status(isReady ? 200 : 503).json({
       success: isReady,
+
       data: {
         service: 'BookSync API',
-        status: isReady ? 'ready' : 'unavailable',
-        database: isReady ? 'connected' : 'disconnected',
+
+        status: isReady
+          ? 'ready'
+          : 'unavailable',
+
+        database: isReady
+          ? 'connected'
+          : 'disconnected',
+
         timestamp: new Date().toISOString(),
       },
     })
   })
 
-  // Authentication and user routes
-  app.use('/api/v1/auth', createAuthRouter())
+  // ==========================================
+  // AUTHENTICATION AND USER ROUTES
+  // ==========================================
 
-  app.use('/api/v1/users', createUserRouter())
+  app.use(
+    '/api/v1/auth',
+    createAuthRouter()
+  )
 
-  app.use('/api/v1/businesses', createBusinessRouter())
+  app.use(
+    '/api/v1/users',
+    createUserRouter()
+  )
 
-  app.use('/api/v1/businesses', createCatalogRouter())
+  // ==========================================
+  // BUSINESS ROUTES
+  // ==========================================
 
-  // Future business routes
+  app.use(
+    '/api/v1/businesses',
+    createBusinessRouter()
+  )
+
+  // SERVICES AND STAFF
+
+  app.use(
+    '/api/v1/businesses',
+    createCatalogRouter()
+  )
+
+  // AVAILABILITY AND APPOINTMENTS
+
+  app.use(
+    '/api/v1/businesses',
+    createAppointmentRouter()
+  )
+
+  // CANCELLATION AND RESCHEDULING
+
+  app.use(
+    '/api/v1/businesses',
+    createLifecycleRouter()
+  )
+
+  // AUTOMATED WAITLIST
+
+  app.use(
+    '/api/v1/businesses',
+    createWaitlistRouter()
+  )
+
+  // ==========================================
+  // CUSTOMER ROUTES
+  // ==========================================
+
+  app.use(
+    '/api/v1/me',
+    createMyAppointmentRouter()
+  )
+
+  app.use(
+    '/api/v1/me',
+    createMyWaitlistRouter()
+  )
+
+  // ==========================================
+  // GLOBAL ERROR HANDLING
+  // ==========================================
 
   app.use(notFound)
+
   app.use(errorHandler)
 
   return app
