@@ -1,180 +1,207 @@
 
 import {
-  CalendarCheck,
-  CheckCircle2,
-  AlertCircle,
-  LoaderCircle,
-  RefreshCw,
-  Database,
-  Server,
-  Monitor,
-} from 'lucide-react'
+  Routes,
+  Route,
+  Navigate,
+  useLocation,
+} from 'react-router'
 
-import { useSystemStatus } from './hooks/useSystemStatus'
+import { useAuth } from './hooks/useAuth.js'
 
-export default function App() {
-  const {
-    data,
-    isPending,
-    isError,
-    isFetching,
-    refetch,
-  } = useSystemStatus()
+import AuthPage from './pages/auth/AuthPage.jsx'
+import Dashboard from './pages/Dashboard.jsx'
+import AppLayout from './layouts/AppLayout.jsx'
 
-  const isReady =
-    !isError &&
-    data?.status === 'ready' &&
-    data?.database === 'connected'
+import Explore from './pages/customer/Explore.jsx'
+import Booking from './pages/customer/Booking.jsx'
+import Appointments from './pages/customer/Appointments.jsx'
+import Waitlist from './pages/customer/Waitlist.jsx'
+
+import Businesses from './pages/admin/Businesses.jsx'
+import BusinessAdmin from './pages/admin/BusinessAdmin.jsx'
+
+import StaffPortal, {
+  StaffBusinesses,
+} from './pages/staff/StaffPortal.jsx'
+
+import Notifications from './pages/Notifications.jsx'
+import Profile from './pages/Profile.jsx'
+
+import {
+  Loading,
+  ErrorBox,
+} from './components/Feedback.jsx'
+
+function BookingRoute({ user }) {
+  const location = useLocation()
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-6">
-      <section className="w-full max-w-lg rounded-xl border border-border bg-surface p-8 shadow-sm">
-
-        <div className="text-center">
-          <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-xl bg-primary text-white">
-            <CalendarCheck size={28} />
-          </div>
-
-          <h1 className="text-3xl font-bold text-heading">
-            BookSync
-          </h1>
-
-          <p className="mt-2 text-muted">
-            Every Slot Matters.
-          </p>
-
-          <p className="mt-4 text-sm leading-relaxed text-muted">
-            Smart Appointment Scheduling and
-            Automated Waitlist Management Platform.
-          </p>
-        </div>
-
-        <div className="my-6 border-t border-border" />
-
-        <h2 className="mb-4 text-sm font-semibold text-heading">
-          System Status
-        </h2>
-
-        <div className="space-y-3">
-
-          <StatusRow
-            icon={Monitor}
-            label="React Frontend"
-            status="Online"
-            healthy
-          />
-
-          <StatusRow
-            icon={Server}
-            label="Express Backend"
-            status={
-              isPending
-                ? 'Checking'
-                : isReady
-                  ? 'Ready'
-                  : 'Unavailable'
-            }
-            healthy={isReady}
-            loading={isPending}
-          />
-
-          <StatusRow
-            icon={Database}
-            label="MongoDB Atlas"
-            status={
-              isPending
-                ? 'Checking'
-                : isReady
-                  ? 'Connected'
-                  : 'Not verified'
-            }
-            healthy={isReady}
-            loading={isPending}
-          />
-
-        </div>
-
-        <div
-          aria-live="polite"
-          className={`mt-6 flex items-center justify-center gap-2 rounded-lg px-4 py-3 text-sm font-medium ${
-            isPending
-              ? 'bg-slate-50 text-muted'
-              : isReady
-                ? 'bg-green-50 text-success'
-                : 'bg-red-50 text-danger'
-          }`}
-        >
-          {isPending ? (
-            <>
-              <LoaderCircle
-                size={18}
-                className="animate-spin"
-              />
-              Checking system status...
-            </>
-          ) : isReady ? (
-            <>
-              <CheckCircle2 size={18} />
-              All systems operational
-            </>
-          ) : (
-            <>
-              <AlertCircle size={18} />
-              System currently unavailable
-            </>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => refetch()}
-          disabled={isFetching}
-          className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg border border-border px-4 py-2.5 text-sm font-medium transition-colors hover:bg-slate-50 disabled:opacity-50"
-        >
-          <RefreshCw
-            size={16}
-            className={isFetching ? 'animate-spin' : ''}
-          />
-          {isFetching ? 'Checking...' : 'Refresh Status'}
-        </button>
-
-        <p className="mt-5 text-center text-xs text-muted">
-          BookSync · Development v0.1.0
-        </p>
-
-      </section>
-    </main>
+    <Booking
+      key={`${location.pathname}${location.search}`}
+      user={user}
+    />
   )
 }
 
-function StatusRow({
-  icon: Icon,
-  label,
-  status,
-  healthy,
-  loading = false,
-}) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
-      <div className="flex items-center gap-3">
-        <Icon size={18} className="text-muted" />
+export default function App() {
+  const auth = useAuth()
 
-        <span className="text-sm font-medium">
-          {label}
-        </span>
+  if (auth.isLoading) {
+    return (
+      <div className="full-screen-center">
+        <Loading message="Connecting to BookSync..." />
       </div>
+    )
+  }
 
-      <span
-        className={`text-xs font-semibold ${
-          loading
-            ? 'text-muted'
-            : healthy
-              ? 'text-success'
-              : 'text-danger'
-        }`}
+  if (auth.error) {
+    return (
+      <div className="full-screen-center">
+        <ErrorBox
+          error={auth.error}
+          onRetry={() => auth.retry()}
+        />
+      </div>
+    )
+  }
+
+  const user = auth.user
+
+  return (
+    <Routes>
+      {/* PUBLIC ROUTES */}
+
+      <Route
+        path="/"
+        element={
+          <Navigate
+            to={user ? '/dashboard' : '/login'}
+            replace
+          />
+        }
+      />
+
+      <Route
+        path="/login"
+        element={
+          user
+            ? <Navigate to="/dashboard" replace />
+            : <AuthPage
+                key="login"
+                mode="login"
+                auth={auth}
+              />
+        }
+      />
+
+      <Route
+        path="/register"
+        element={
+          user
+            ? <Navigate to="/dashboard" replace />
+            : <AuthPage
+                key="register"
+                mode="register"
+                auth={auth}
+              />
+        }
+      />
+
+      {/* AUTHENTICATED APPLICATION */}
+
+      <Route
+        element={
+          user
+            ? <AppLayout key={user.id} auth={auth} />
+            : <Navigate to="/login" replace />
+        }
       >
-        {status}
-      </span>
-    </div>
+        <Route
+          path="/dashboard"
+          element={
+            user ? <Dashboard user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/explore"
+          element={<Explore />}
+        />
+
+        <Route
+          path="/explore/:businessId"
+          element={
+            user ? <BookingRoute user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/appointments"
+          element={
+            user ? <Appointments user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/waitlist"
+          element={
+            user ? <Waitlist user={user} /> : null
+          }
+        />
+
+        {/* BUSINESS ADMIN PORTAL */}
+
+        <Route
+          path="/manage"
+          element={
+            user ? <Businesses user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/manage/:businessId"
+          element={
+            user ? <BusinessAdmin user={user} /> : null
+          }
+        />
+
+        {/* STAFF PORTAL */}
+
+        <Route
+          path="/staff"
+          element={
+            user ? <StaffBusinesses user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/staff/:businessId"
+          element={
+            user ? <StaffPortal user={user} /> : null
+          }
+        />
+
+        {/* NOTIFICATIONS AND ACCOUNT */}
+
+        <Route
+          path="/notifications"
+          element={
+            user ? <Notifications user={user} /> : null
+          }
+        />
+
+        <Route
+          path="/profile"
+          element={
+            user ? <Profile user={user} /> : null
+          }
+        />
+      </Route>
+
+      <Route
+        path="*"
+        element={<Navigate to="/" replace />}
+      />
+    </Routes>
   )
 }
